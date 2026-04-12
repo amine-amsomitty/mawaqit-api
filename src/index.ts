@@ -4,13 +4,22 @@ import cron, { Patterns } from "@elysiajs/cron";
 
 type Times = [string, string, string, string, string];
 
+type MawaqitJSON = {
+  timezone: string;
+  calendar: Array<Times[]> // [0;12[; -> [1;30~31]
+  times: Times;
+};
+
 const prayers = ["Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"] as const;
 const timeCache: Map<string, [Times, string]> = new Map();
 
-function getDateFromTime(time: string, timeZone: string) {
+function getDateFromTime(time: string, timeZone: string, addDay = true) {
   const [hours, minutes] = time.split(":").map(it => Number(it));
   const dateTime = DateTime.fromObject({ hour: hours, minute: minutes }, { zone: timeZone });
   if(dateTime.invalidReason !== null) throw new Error(dateTime.invalidReason + "\n" + dateTime.invalidExplanation);
+  if(addDay && dateTime.diff(DateTime.now().setZone(timeZone)).as("seconds") < 0) {
+    return dateTime.plus({ days: 1 });
+  }
   return dateTime;
 }
 
@@ -27,27 +36,37 @@ async function getTimesMosquee(mosquee: string): Promise<DateTime[]> {
   if(typeof res !== "string") {
     throw res;
   }
-  
-  const timesMatch = (/"times":\s*(\[("\d{2}:\d{2}",){4}("\d{2}:\d{2}")])/gm).exec(res)?.[0];
-  const timeZoneMatch = (/"timezone":"[^"]+"/gm).exec(res)?.[0]?.replaceAll("\\", "");
-  if(timesMatch === undefined || timeZoneMatch === undefined) {
+
+  const currDate = DateTime.now();
+  const rawJSON = /let confData = (.+);/gm.exec(res)?.[1];
+  if(rawJSON === undefined)
     throw new Error("An error occured while parsing");
+  const json = JSON.parse(rawJSON) as MawaqitJSON;
+  const timezone = json.timezone;
+  let times = json.calendar[currDate.month - 1][currDate.day];
+  if(getDateFromTime(times[4], timezone, false).diffNow().as('seconds') < 0) {
+    const tmrw = currDate.plus({ days: 1 });
+    times = json.calendar[tmrw.month - 1][tmrw.day];
   }
   
-  const { times, timezone } = JSON.parse(`{${timesMatch}, ${timeZoneMatch}}`);
   timeCache.set(mosquee, [times, timezone]);
   return (times as Times).map(it => getDateFromTime(it, timezone));
 }
 
-async function getNextPrayer(mosquee: string): Promise<[string, DateTime]> {
+async function getNextPrayer(mosquee: string, allowRecusion = true): Promise<[string, DateTime]> {
   const currentDate = DateTime.now();
   const times = await getTimesMosquee(mosquee);
   
-  const index = times.findIndex(it => {
+  let index = times.findIndex(it => {
     const date = it;
     return date >= currentDate;
   });
+
   if(index === -1) {
+    if(allowRecusion) {
+      timeCache.delete(mosquee);
+      return getNextPrayer(mosquee, false);
+    }
     return [prayers[0], times[0]];
   }
   
@@ -57,12 +76,12 @@ async function getNextPrayer(mosquee: string): Promise<[string, DateTime]> {
 async function getNextPrayerFormatted(mosquee: string, relative: boolean, userTimeZone?: string): Promise<string | null> {
   let [nextPrayer, date] = await getNextPrayer(mosquee);
   
-  if(relative) {  
-    let timeLeft = date.diffNow(["hour", "minute"]).mapUnits(n => Math.floor(n));
+  if(relative) {
+    let timeLeft = date.diff(DateTime.now().setZone(userTimeZone ?? "local"), ["hour", "minute"]).mapUnits(n => Math.floor(n));
     if(timeLeft.hours < 0) {
       timeCache.delete(mosquee);
       [nextPrayer, date] = await getNextPrayer(mosquee);
-      timeLeft = date.diffNow(["hour", "minute"]).mapUnits(n => Math.floor(n));
+      timeLeft = date.diff(DateTime.now().setZone(userTimeZone ?? "local"), ["hour", "minute"]).mapUnits(n => Math.floor(n));
     }
 
     const lessThanAnHour = timeLeft.hours === 0;
