@@ -2,7 +2,7 @@ import { DateTime } from "luxon";
 import { Elysia } from "elysia";
 import cron, { Patterns } from "@elysiajs/cron";
 
-type Times = [string, string, string, string, string];
+type Times = [string, string, string, string, string, string];
 
 type MawaqitJSON = {
   timezone: string;
@@ -25,7 +25,7 @@ function getDateFromTime(time: string, timeZone: string, addDay = true) {
 
 async function getTimesMosquee(mosquee: string): Promise<DateTime[]> {
   const [cachedTimes, cachedTimeZone] = timeCache.get(mosquee) ?? [undefined];
-  if(cachedTimes !== undefined) return cachedTimes.map(it => getDateFromTime(it, cachedTimeZone));
+  if(cachedTimes !== undefined) return cachedTimes.map(it => getDateFromTime(it, cachedTimeZone, false));
   
   const res = await fetch(`https://mawaqit.net/fr/${mosquee}`)
     .then(it => {
@@ -44,13 +44,22 @@ async function getTimesMosquee(mosquee: string): Promise<DateTime[]> {
   const json = JSON.parse(rawJSON) as MawaqitJSON;
   const timezone = json.timezone;
   let times = json.calendar[currDate.month - 1][currDate.day];
-  if(getDateFromTime(times[4], timezone, false).diffNow().as('seconds') < 0) {
+  if(getDateFromTime(times[5], timezone, false).diffNow().as('seconds') < 0) {
     const tmrw = currDate.plus({ days: 1 });
     times = json.calendar[tmrw.month - 1][tmrw.day];
   }
   
   timeCache.set(mosquee, [times, timezone]);
-  return (times as Times).map(it => getDateFromTime(it, timezone));
+  return (times as Times).map(it => getDateFromTime(it, timezone, false));
+}
+
+async function getTimesMosqueeAsObject(mosquee: string): Promise<Record<string, string>> {
+  const times = await getTimesMosquee(mosquee);
+  const result: Record<string, string> = {};
+  prayers.forEach((prayer, i) => {
+    result[prayer] = times[i > 0 ? i + 1 : i].toISO()!;
+  });
+  return result;
 }
 
 async function getNextPrayer(mosquee: string, allowRecusion = true): Promise<[string, DateTime]> {
@@ -58,7 +67,7 @@ async function getNextPrayer(mosquee: string, allowRecusion = true): Promise<[st
   const times = await getTimesMosquee(mosquee);
   
   const sorted = prayers
-    .map((prayer, i) => [prayer, times[i]] as [string, DateTime])
+    .map((prayer, i) => [prayer, times[i > 0 ? i + 1 : i]] as [string, DateTime])
     .sort((a, b) => a[1].toMillis() - b[1].toMillis());
   
   const index = sorted.findIndex(it => it[1] >= currentDate);
@@ -74,7 +83,7 @@ async function getNextPrayer(mosquee: string, allowRecusion = true): Promise<[st
   return sorted[index];
 }
 
-async function getNextPrayerFormatted(mosquee: string, relative: boolean, userTimeZone?: string): Promise<string | null> {
+async function getNextPrayerFormatted(mosquee: string, relative: boolean, userTimeZone?: string): Promise<Record<string, string>> {
   let [nextPrayer, date] = await getNextPrayer(mosquee);
   
   if(relative) {
@@ -87,19 +96,19 @@ async function getNextPrayerFormatted(mosquee: string, relative: boolean, userTi
 
     const lessThanAnHour = timeLeft.hours === 0;
     if(lessThanAnHour && timeLeft.minutes === 0) {
-      return `${nextPrayer} now`;
+      return { name: nextPrayer, message: `${nextPrayer} now` };
     }
     
     const unit = lessThanAnHour ? "min" : "hours";
-    return `${nextPrayer} in ${lessThanAnHour ? "" : (timeLeft.hours + ":")}${(timeLeft.minutes < 10 ? "0" : "") + timeLeft.minutes} ${unit}`;
+    return { name: nextPrayer, message: `${nextPrayer} in ${lessThanAnHour ? "" : (timeLeft.hours + ":")}${(timeLeft.minutes < 10 ? "0" : "") + timeLeft.minutes} ${unit}` };
   }
   
-  if(userTimeZone === undefined) return date.toISO(); // Etc/UTC timestamp
+  if(userTimeZone === undefined) return { name: nextPrayer, time: date.toISO()! };
   const newDate = date.setZone(userTimeZone);
   if(newDate.invalidReason !== null) {
     throw new Error(newDate.invalidReason + "\n" + newDate.invalidExplanation);
   }
-  return newDate.toISO();
+  return { name: nextPrayer, time: newDate.toISO()! };
 }
 
 const app = new Elysia()
@@ -114,7 +123,7 @@ const app = new Elysia()
     })
   )
   .get("/", () => "Hello Elysia")
-  .get("/times/:mosquee", async ({params: { mosquee }}) => await getTimesMosquee(mosquee))
+  .get("/times/:mosquee", async ({params: { mosquee }}) => await getTimesMosqueeAsObject(mosquee))
   .get("/nextPrayer/:mosquee", async ({params: { mosquee }, query}) => await getNextPrayerFormatted(mosquee, false, query["timeZone"]))
   .get("/nextPrayer/relative/:mosquee", async ({params: { mosquee }}) => await getNextPrayerFormatted(mosquee, true))
   .listen(3000);
